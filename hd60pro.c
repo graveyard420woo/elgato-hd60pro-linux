@@ -47,7 +47,7 @@
 #include <sound/initval.h>
 
 #define DRV_NAME	"hd60pro"
-#define DRV_VERSION	"0.7.0"
+#define DRV_VERSION	"0.8.0"
 
 /* ---- register map ------------------------------------------------------ */
 #define R0_DOORBELL	0x00
@@ -123,6 +123,32 @@ static bool mst_init = true;
 module_param(mst_init, bool, 0444);
 MODULE_PARM_DESC(mst_init, "Initialise the MST3367 HDMI receiver at load time (default y)");
 
+static bool hdmi_tx = true;
+module_param(hdmi_tx, bool, 0444);
+MODULE_PARM_DESC(hdmi_tx, "Initialise and drive the CAT6612/IT66121 HDMI passthrough transmitter at 0x98 (default y)");
+
+static bool tx_audio = true;
+module_param(tx_audio, bool, 0644);
+MODULE_PARM_DESC(tx_audio, "Enable 48 kHz stereo audio on HDMI passthrough output (default y)");
+
+/*
+static int tx_fmt = 0x40;
+module_param(tx_fmt, int, 0644);
+MODULE_PARM_DESC(tx_fmt, "HDMI TX input format (reg 0x70): 0x40=YCbCr422 (default), 0x80=YCbCr444, 0x00=RGB444");
+*/
+
+static int tx_fmt = 0x40;
+module_param(tx_fmt, int, 0644);
+MODULE_PARM_DESC(tx_fmt, "HDMI TX reg 0x70 value");
+
+static int tx_reg71 = 0x1c;
+module_param(tx_reg71, int, 0644);
+MODULE_PARM_DESC(tx_reg71, "HDMI TX reg 0x71 value");
+
+static int tx_phase = -1;
+module_param(tx_phase, int, 0644);
+MODULE_PARM_DESC(tx_phase, "Override MST3367 output clock phase reg p0:0x03 (-1=auto)");
+
 static bool uv_swap;
 module_param(uv_swap, bool, 0644);
 MODULE_PARM_DESC(uv_swap, "Swap U/V planes in 4:2:0 mode (set if colours are wrong)");
@@ -174,6 +200,16 @@ struct hd60_dev {
 	u32			fw_major, fw_minor;
 	bool			hw_ready;
 	u8			mst_page;
+
+	/* CAT6612 / IT66121 HDMI passthrough transmitter (I2C 0x98) */
+	u8			tx_type;	/* 0=none, 1=CAT6612, 2=IT66121 */
+	u8			tx_id[4];	/* regs 0x01, 0x02, 0x03, 0x05 */
+	u8			tx_status;	/* last read reg 0x0e */
+	u8			tx_vic;
+	u8			tx_fmt_cur;
+	u32			tx_w, tx_h, tx_fps;
+	bool			tx_il;
+	bool			tx_active;
 
 	struct hd60_dmabuf	vbuf[NUM_VBUF];
 	struct hd60_dmabuf	ebuf_main[NUM_VBUF];
@@ -410,6 +446,7 @@ static int hd60_cmd(struct hd60_dev *d, u32 id, const u32 *p, int np,
 #define CMD_GPIO_SET	0x15
 #define CMD_GPIO_DIR	0x17
 #define MST_ADDR	0x9c	/* MStar MST3367 HDMI receiver (8-bit address) */
+#define TX_ADDR		0x98	/* CAT6612 / IT66121 HDMI TX (8-bit address) */
 
 static int hd60_i2c_wr(struct hd60_dev *d, u8 addr, u8 reg, u8 val)
 {
@@ -449,6 +486,353 @@ static u8 mst_rd(struct hd60_dev *d, u8 page, u8 reg)
 	mst_page(d, page);
 	hd60_i2c_rd(d, MST_ADDR, reg, &v);
 	return v;
+}
+
+/* ======================================================================== */
+/* CAT6612 / IT66121 HDMI passthrough transmitter (I2C 0x98)                */
+/* Sequence reconstructed from e60MZ0380.X64.SYS (1cfa:0003 / 1cfa:0006).   */
+/* ======================================================================== */
+
+static int tx_wr(struct hd60_dev *d, u8 reg, u8 val)
+{
+	return hd60_i2c_wr(d, TX_ADDR, reg, val);
+}
+
+static u8 tx_rd(struct hd60_dev *d, u8 reg)
+{
+	u8 v = 0;
+
+	hd60_i2c_rd(d, TX_ADDR, reg, &v);
+	return v;
+}
+
+static void tx_mod(struct hd60_dev *d, u8 reg, u8 mask, u8 val)
+{
+	u8 v = tx_rd(d, reg);
+
+	tx_wr(d, reg, (v & ~mask) | (val & mask));
+}
+
+static void hd60_tx_set_avmute(struct hd60_dev *d, bool mute)
+{
+	tx_wr(d, 0x0f, 0x00);
+	tx_wr(d, 0xc1, mute ? 0x01 : 0x00);
+	tx_wr(d, 0xc6, 0x03);
+}
+
+static void hd60_tx_init(struct hd60_dev *d)
+{
+	int r;
+
+	d->tx_type = 0;
+	d->tx_active = false;
+	if (!hdmi_tx)
+		return;
+	/* Rev 3 (1cfa:0010) uses a different HDMI receiver/TX path */
+	if (d->pdev->subsystem_vendor == 0x1cfa &&
+	    d->pdev->subsystem_device == 0x0010) {
+		dev_info(&d->pdev->dev, "HDMI TX: skipping init on Rev 3 (1cfa:0010)\n");
+		return;
+	}
+
+	tx_wr(d, 0x0f, 0x00);
+	d->tx_id[0] = tx_rd(d, 0x01);
+	d->tx_id[1] = tx_rd(d, 0x02);
+	d->tx_id[2] = tx_rd(d, 0x03);
+	d->tx_id[3] = tx_rd(d, 0x05);
+
+	if (d->tx_id[0] == 0xca && d->tx_id[1] == 0x11 &&
+	    d->tx_id[2] == 0x16 && (d->tx_id[3] & 0x20))
+		d->tx_type = 1;		/* CAT6612 */
+	else if (d->tx_id[0] == 0x49 && d->tx_id[1] == 0x12 &&
+		 d->tx_id[2] == 0x16)
+		d->tx_type = 2;		/* IT66121 */
+
+	if (!d->tx_type) {
+		dev_warn(&d->pdev->dev,
+			 "HDMI TX: unrecognised chip at 0x%02x (id %02x %02x %02x %02x)\n",
+			 TX_ADDR, d->tx_id[0], d->tx_id[1], d->tx_id[2], d->tx_id[3]);
+		return;
+	}
+
+	/* Reset and default setup (matches Windows InitHDMITX) */
+	tx_wr(d, 0x05, 0x00);
+	tx_wr(d, 0x04, 0x3d);
+	msleep(5);
+	tx_wr(d, 0x04, 0x1d);		/* hold VID/AUD/HDCP in reset */
+	tx_wr(d, 0x61, 0x30);		/* AFE power down & reset */
+	tx_wr(d, 0x09, 0xb2);		/* INT mask 1 */
+	tx_wr(d, 0x0a, 0xf8);		/* INT mask 2 */
+	tx_wr(d, 0x0b, 0x37);		/* INT mask 3 */
+	for (r = 0xc9; r <= 0xd0; r++)
+		tx_wr(d, r, 0x00);	/* disable infoframe/packet repeats */
+	hd60_tx_set_avmute(d, true);
+
+	d->tx_status = tx_rd(d, 0x0e);
+	dev_info(&d->pdev->dev,
+		 "HDMI TX: %s initialised at 0x%02x (id %02x %02x %02x %02x, status=%02x HPD=%d RxSen=%d VidStable=%d)\n",
+		 d->tx_type == 1 ? "CAT6612" : "IT66121", TX_ADDR,
+		 d->tx_id[0], d->tx_id[1], d->tx_id[2], d->tx_id[3],
+		 d->tx_status,
+		 !!(d->tx_status & 0x40),
+		 !!(d->tx_status & 0x20),
+		 !!(d->tx_status & 0x10));
+}
+
+static void hd60_tx_lookup_mode(u32 w, u32 h, u32 fps, bool interlaced,
+				u8 *vic, u32 *pclk, u8 *phase)
+{
+	/* Defaults suitable for unknown 1080p-class signals */
+	*vic = 0;
+	*pclk = (u32)((u64)w * h * fps * 5 / 4);
+	*phase = 0xc8;
+
+	if (w == 1920 && h == 1080) {
+		if (interlaced) {
+			*pclk = 74250000;
+			*phase = 0x08;
+			if (fps >= 55)
+				*vic = 5;
+			else if (fps >= 45)
+				*vic = 20;
+		} else {
+			*phase = 0xc8;
+			if (fps >= 55) {
+				*vic = 16;
+				*pclk = 148500000;
+			} else if (fps >= 45) {
+				*vic = 31;
+				*pclk = 148500000;
+			} else if (fps >= 28 && fps <= 32) {
+				*vic = 34;
+				*pclk = 74250000;
+			} else if (fps == 25) {
+				*vic = 33;
+				*pclk = 74250000;
+			} else if (fps >= 23 && fps <= 24) {
+				*vic = 32;
+				*pclk = 74250000;
+			}
+		}
+	} else if (w == 1280 && h == 720) {
+		*pclk = 74250000;
+		*phase = 0x40;
+		if (fps >= 55)
+			*vic = 4;
+		else if (fps >= 45)
+			*vic = 19;
+		else if (fps >= 28 && fps <= 32)
+			*vic = 62;
+		else if (fps == 25)
+			*vic = 61;
+		else if (fps >= 23 && fps <= 24)
+			*vic = 60;
+	} else if (w == 720 && h == 480) {
+		*pclk = 27000000;
+		*phase = 0x08;
+		*vic = interlaced ? 6 : 2;
+	} else if (w == 720 && h == 576) {
+		*pclk = 27000000;
+		*phase = 0x08;
+		*vic = interlaced ? 21 : 17;
+	} else if (w == 640 && h == 480) {
+		*pclk = 25175000;
+		*phase = 0x08;
+		*vic = 1;
+	}
+}
+
+static void hd60_tx_set_avi(struct hd60_dev *d, u8 vic, u32 h, u8 in_fmt)
+{
+	u8 pb[13] = { 0 };
+	u8 sum = 0;
+	int i;
+
+	/* Map IT66121 input format (reg 0x70[7:6]) to AVI InfoFrame PB1[6:5] */
+	if ((in_fmt & 0xc0) == 0x40)
+		pb[0] = 0x30;		/* YCbCr 4:2:2 + Active Format Info */
+	else if ((in_fmt & 0xc0) == 0x80)
+		pb[0] = 0x50;		/* YCbCr 4:4:4 + Active Format Info */
+	else
+		pb[0] = 0x10;		/* RGB + Active Format Info */
+
+	pb[1] = (h >= 720) ? 0xa8 : 0x58;	/* BT.709 16:9 / BT.601 4:3 */
+	pb[3] = vic;
+
+	for (i = 0; i < 13; i++)
+		sum += pb[i];
+
+	tx_wr(d, 0x0f, 0x01);		/* Bank 1 */
+	tx_wr(d, 0x58, pb[0]);
+	tx_wr(d, 0x59, pb[1]);
+	tx_wr(d, 0x5a, pb[2]);
+	tx_wr(d, 0x5b, pb[3]);
+	tx_wr(d, 0x5c, pb[4]);
+	tx_wr(d, 0x5e, pb[5]);
+	tx_wr(d, 0x5f, pb[6]);
+	tx_wr(d, 0x60, pb[7]);
+	tx_wr(d, 0x61, pb[8]);
+	tx_wr(d, 0x62, pb[9]);
+	tx_wr(d, 0x63, pb[10]);
+	tx_wr(d, 0x64, pb[11]);
+	tx_wr(d, 0x65, pb[12]);
+	tx_wr(d, 0x5d, (u8)(0x6f - sum));	/* CEA-861 checksum */
+	tx_wr(d, 0x0f, 0x00);		/* Bank 0 */
+	tx_wr(d, 0xcd, 0x03);		/* Enable AVI InfoFrame repeat */
+}
+
+static void hd60_tx_set_audio(struct hd60_dev *d)
+{
+	/* Configure 48 kHz, 16-bit, 2-channel LPCM I2S audio (matches Windows) */
+	tx_wr(d, 0x0f, 0x00);
+	tx_mod(d, 0x04, 0x04, 0x04);	/* hold audio reset */
+	tx_wr(d, 0xe2, 0xe4);		/* I2S input format */
+	tx_wr(d, 0xe3, 0x00);
+	tx_wr(d, 0xe4, 0x08);		/* 2 channels */
+	tx_wr(d, 0xe0, 0x01);		/* I2S enable */
+	tx_wr(d, 0xe1, 0x01);
+
+	tx_wr(d, 0x0f, 0x01);		/* Bank 1: N=6144 (0x1800) for 48 kHz */
+	tx_wr(d, 0x33, 0x00);
+	tx_wr(d, 0x34, 0x18);
+	tx_wr(d, 0x35, 0x00);
+	tx_wr(d, 0x91, 0x00);		/* Channel status */
+	tx_wr(d, 0x92, 0x00);
+	tx_wr(d, 0x93, 0x03);
+	tx_wr(d, 0x94, 0x21);
+	tx_wr(d, 0x95, 0x43);
+	tx_wr(d, 0x96, 0x65);
+	tx_wr(d, 0x97, 0x87);
+	tx_wr(d, 0x98, 0x02);		/* 48 kHz */
+	tx_wr(d, 0x99, 0xd2);		/* 16-bit, 48 kHz original */
+
+	tx_wr(d, 0x0f, 0x00);
+	tx_wr(d, 0xc5, 0x00);
+	tx_wr(d, 0x58, 0x04);
+
+	/* Audio InfoFrame: 2ch LPCM, 48 kHz */
+	tx_wr(d, 0x0f, 0x01);
+	tx_wr(d, 0x68, 0x01);		/* CC=1 (2 channels) */
+	tx_wr(d, 0x6b, 0x00);
+	tx_wr(d, 0x6c, 0x00);
+	tx_wr(d, 0x6d, 0x70);		/* checksum: 0x71 - 0x01 */
+	tx_wr(d, 0x0f, 0x00);
+	tx_wr(d, 0xce, 0x03);		/* Enable Audio InfoFrame repeat */
+}
+
+static void hd60_tx_disable(struct hd60_dev *d)
+{
+	if (!d->tx_type || !d->tx_active)
+		return;
+	hd60_tx_set_avmute(d, true);
+	tx_wr(d, 0x04, 0x1d);		/* hold VID/AUD/HDCP in reset */
+	tx_wr(d, 0x61, 0x30);		/* power down AFE */
+	d->tx_active = false;
+	d->tx_vic = 0;
+	d->tx_status = tx_rd(d, 0x0e);
+	dev_info(&d->pdev->dev, "HDMI TX: output disabled (status=%02x)\n", d->tx_status);
+}
+
+static void hd60_tx_setmode(struct hd60_dev *d)
+{
+	u8 v, vic, phase, in_fmt = (u8)tx_fmt;
+	u32 pclk;
+	bool high_freq;
+	int r;
+
+	if (!hdmi_tx || !d->tx_type)
+		return;
+
+	if (d->tx_active && d->tx_w == d->sig_w && d->tx_h == d->sig_h &&
+	    d->tx_fps == d->sig_fps && d->tx_il == d->sig_interlaced &&
+	    d->tx_fmt_cur == in_fmt)
+		return;
+
+	hd60_tx_lookup_mode(d->sig_w, d->sig_h, d->sig_fps, d->sig_interlaced,
+			    &vic, &pclk, &phase);
+	if (tx_phase >= 0)
+		phase = (u8)tx_phase;
+	high_freq = pclk > 80000000;
+
+	/* Enable MST3367 parallel output bus feeding the HDMI TX */
+	v = mst_rd(d, 0, 0xb2);
+	mst_wr(d, 0, 0xb2, v & ~0x08);
+	v = mst_rd(d, 0, 0xb5);
+	mst_wr(d, 0, 0xb5, v & 0xc3);
+	mst_wr(d, 0, 0x03, phase);
+	v = mst_rd(d, 0, 0x0f);
+	mst_wr(d, 0, 0x0f, v | 0x20);
+	mst_wr(d, 0, 0x12, 0x04);
+	v = mst_rd(d, 0, 0x17);
+	mst_wr(d, 0, 0x17, v | 0x02);
+	mst_wr(d, 0, 0x12, 0x00);
+	mst_wr(d, 0, 0x13, 0x14);
+	v = mst_rd(d, 0, 0x60);
+	mst_wr(d, 0, 0x60, v & ~0x04);
+
+	/* Mute & hold TX in reset during reconfiguration */
+	hd60_tx_set_avmute(d, true);
+	tx_wr(d, 0x04, 0x1d);
+
+	/* Input format (from MST3367), bypass CSC, HDMI mode */
+	tx_wr(d, 0x70, in_fmt);
+	tx_wr(d, 0x71, (u8)tx_reg71);
+	tx_wr(d, 0x90, 0x00);
+	for (r = 0x91; r <= 0xa3; r++)
+		tx_wr(d, r, 0xff);
+	tx_wr(d, 0x72, 0x00);
+	tx_wr(d, 0xc0, 0x01);		/* HDMI mode */
+
+	/* AVI InfoFrame */
+	hd60_tx_set_avi(d, vic, d->sig_h, in_fmt);
+
+	/* AFE configuration based on pixel clock (> 80 MHz = high freq) */
+	tx_wr(d, 0x61, 0x10);
+	if (d->tx_type == 1) {
+		tx_wr(d, 0x63, 0x01);
+		tx_wr(d, 0x64, high_freq ? 0x56 : 0x1e);
+		tx_wr(d, 0x65, 0x00);
+		tx_mod(d, 0x04, 0x3a, 0x00);	/* clear ENTEST/AREF/VID reset */
+		tx_wr(d, 0x62, high_freq ? 0x89 : 0x19);
+	} else {
+		tx_mod(d, 0x62, 0x90, high_freq ? 0x80 : 0x10);
+		tx_mod(d, 0x64, 0x89, high_freq ? 0x80 : 0x09);
+		tx_mod(d, 0x68, 0x10, high_freq ? 0x80 : 0x10);
+		tx_mod(d, 0x04, 0x3a, 0x00);
+		tx_mod(d, 0x59, 0x08, 0x08);
+	}
+
+	/* Power on AFE */
+	tx_wr(d, 0x0f, 0x00);
+	tx_wr(d, 0x61, 0x00);
+
+	/* Configure HDMI audio */
+	if (tx_audio)
+		hd60_tx_set_audio(d);
+
+	/* Ensure HDCP is disabled, release video/audio reset (keep HDCP reset) */
+	tx_wr(d, 0x22, 0x00);
+	tx_wr(d, 0x20, 0x00);
+	tx_wr(d, 0x04, 0x01);
+
+	/* Clear AVMute to enable TV output */
+	hd60_tx_set_avmute(d, false);
+
+	d->tx_vic = vic;
+	d->tx_fmt_cur = in_fmt;
+	d->tx_w = d->sig_w;
+	d->tx_h = d->sig_h;
+	d->tx_fps = d->sig_fps;
+	d->tx_il = d->sig_interlaced;
+	d->tx_active = true;
+	d->tx_status = tx_rd(d, 0x0e);
+	dev_info(&d->pdev->dev,
+		 "HDMI TX: enabled %ux%u%s@%u (VIC=%u pclk=%uHz hf=%d fmt=%02x phase=%02x status=%02x HPD=%d RxSen=%d VidStable=%d)\n",
+		 d->sig_w, d->sig_h, d->sig_interlaced ? "i" : "p", d->sig_fps,
+		 vic, pclk, high_freq, in_fmt, phase, d->tx_status,
+		 !!(d->tx_status & 0x40),
+		 !!(d->tx_status & 0x20),
+		 !!(d->tx_status & 0x10));
 }
 
 static void hd60_gpio_set(struct hd60_dev *d, int pin, int val)
@@ -682,6 +1066,7 @@ static void hd60_mst_setmode(struct hd60_dev *d)
 	mst_wr(d, 2, 0x20, 0x00);
 	dev_info(&d->pdev->dev, "MST3367: %s input (AVI %02x), colour conversion set\n",
 		 yuv ? "YCbCr" : "RGB", avi);
+	hd60_tx_setmode(d);
 }
 
 /* Port of the Windows MST3367_HDMI_MODE_DETECT routine. */
@@ -753,6 +1138,7 @@ static void hd60_detect_signal(struct hd60_dev *d, bool force)
 
 	d->sig_valid = d->hw_ready && hd60_mst_detect(d);
 	if (!d->sig_valid) {
+		hd60_tx_disable(d);
 		d->sig_w = 1920;
 		d->sig_h = 1080;
 		d->sig_fps = 60;
@@ -966,6 +1352,8 @@ static int hd60_hw_init(struct hd60_dev *d)
 	d->hw_ready = true;
 	if (mst_init)
 		hd60_mst_init(d);
+	if (hdmi_tx)
+		hd60_tx_init(d);
 	return 0;
 }
 
@@ -1778,16 +2166,54 @@ static int hd60_dbg_signal_set(void *data, u64 val)
 {
 	struct hd60_dev *d = data;
 
+	d->tx_active = false;
 	hd60_detect_signal(d, true);
 	hd60_pick_format(d);
 	return 0;
 }
 DEFINE_DEBUGFS_ATTRIBUTE(hd60_dbg_signal_fops, NULL, hd60_dbg_signal_set, "%llu\n");
 
+static int hd60_dbg_tx_regs_show(struct seq_file *s, void *unused)
+{
+	struct hd60_dev *d = s->private;
+	int bank, r;
+
+	seq_printf(s, "tx_type=%u (%s) active=%d vic=%u id=%02x %02x %02x %02x\n",
+		   d->tx_type,
+		   d->tx_type == 1 ? "CAT6612" : (d->tx_type == 2 ? "IT66121" : "none"),
+		   d->tx_active, d->tx_vic,
+		   d->tx_id[0], d->tx_id[1], d->tx_id[2], d->tx_id[3]);
+	if (!d->hw_ready)
+		return 0;
+	d->tx_status = tx_rd(d, 0x0e);
+	seq_printf(s, "status=0x%02x HPD=%d RxSen=%d VidStable=%d Int=%d\n",
+		   d->tx_status,
+		   !!(d->tx_status & 0x40),
+		   !!(d->tx_status & 0x20),
+		   !!(d->tx_status & 0x10),
+		   !!(d->tx_status & 0x80));
+	for (bank = 0; bank <= 1; bank++) {
+		tx_wr(d, 0x0f, bank);
+		seq_printf(s, "--- bank %d ---\n", bank);
+		for (r = 0; r < 0x100; r += 16) {
+			u8 row[16];
+			int c;
+
+			for (c = 0; c < 16; c++)
+				row[c] = tx_rd(d, r + c);
+			seq_printf(s, "%02x: %*ph\n", r, 16, row);
+		}
+	}
+	tx_wr(d, 0x0f, 0x00);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(hd60_dbg_tx_regs);
+
 static void hd60_debugfs_init(struct hd60_dev *d)
 {
 	d->dbg_dir = debugfs_create_dir(pci_name(d->pdev), NULL);
 	debugfs_create_file("regs", 0400, d->dbg_dir, d, &hd60_dbg_regs_fops);
+	debugfs_create_file("tx_regs", 0400, d->dbg_dir, d, &hd60_dbg_tx_regs_fops);
 	debugfs_create_file("cmd", 0600, d->dbg_dir, d, &hd60_dbg_cmd_fops);
 	debugfs_create_file("frame", 0400, d->dbg_dir, d, &hd60_dbg_frame_fops);
 	debugfs_create_file("abuf", 0400, d->dbg_dir, d, &hd60_dbg_abuf_fops);
