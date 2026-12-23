@@ -1,3 +1,16 @@
+<img width="500" height="239" alt="GYhd60Pro_img" src="https://github.com/user-attachments/assets/e531c9ac-13b9-4926-bd1a-68b54376f220" />
+
+Updated to include working HDMI passthrough!!!! BIG WOOO!! Huge ups to the original author for getting this functional in the first place. This version  makes the output HDMI port on the back of the Elgato HD60 Pro functional again in Linux (tested on Debian 13) Now you can capture the video input from the Elgato in OBS and also have the HD60 Pro display zero latency output of that video to your TV or monitor. Just like in Windows! Great for using this to lives stream games live capture or just to have full functionality of the card again to drive a large TV from the PC on Linux from any game console is wonderful.
+
+Updates were to the I2C code, the output forwarding byte ordering and the resulting yuv colorspace bug fixes.
+
+just run the install.sh normally as you would with the original version!
+
+I hope this helps you!!!
+-graveyard
+
+--------------------------
+
 # hd60pro — Linux driver for the Elgato Game Capture HD60 Pro
 
 Made with Claude Code.
